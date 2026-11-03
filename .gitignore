@@ -1,0 +1,25 @@
+# dependencies
+node_modules/
+
+# build output
+dist/
+build/
+out/
+
+# logs
+*.log
+
+# env files
+.env
+.env.*
+
+# editor / tooling
+.codebuddy/
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+
+# source maps
+*.map
