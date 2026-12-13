@@ -43,6 +43,19 @@ async function parse(res) {
   }
 }
 
+// 后端登录态失效统一返回 HTTP 401 + code 40100。这里派发全局事件，
+// 由 auth store 清本地登录态；认证类接口（/auth/login 等）的 401 是业务失败，不处理。
+const AUTH_EXPIRED_EVENT = 'exam:auth-expired'
+const isAuthExpired = (e) => e instanceof ApiError && (e.status === 401 || e.code === 40100)
+function notifyAuthExpired(path, tokenAtRequest) {
+  if (path.startsWith('/auth/')) return
+  // 请求发出后别的标签页已重新登录：这个 401 属于旧会话，不能据此清掉新登录态
+  if (tokenAtRequest !== getToken()) return
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT, { detail: { token: tokenAtRequest } }))
+  }
+}
+
 export async function request(path, { method = 'GET', body, headers = {}, signal } = {}) {
   const token = getToken()
   let res
@@ -61,15 +74,20 @@ export async function request(path, { method = 'GET', body, headers = {}, signal
     // fetch 抛错 = 请求真的没发出去（后端没起 / 网络断），明确提示便于排查
     throw new ApiError('无法连接服务器，请确认后端已启动（make run）', { code: -1, status: 0 })
   }
-  const payload = await parse(res)
-  if (!res.ok) {
-    const envelope = payload && typeof payload === 'object' ? payload : null
-    throw new ApiError(
-      (envelope && (envelope.message || envelope.error)) || `请求失败：${res.status}`,
-      { code: envelope && envelope.code, status: res.status }
-    )
+  try {
+    const payload = await parse(res)
+    if (!res.ok) {
+      const envelope = payload && typeof payload === 'object' ? payload : null
+      throw new ApiError(
+        (envelope && (envelope.message || envelope.error)) || `请求失败：${res.status}`,
+        { code: envelope && envelope.code, status: res.status }
+      )
+    }
+    return unwrap(payload, res.status)
+  } catch (e) {
+    if (isAuthExpired(e)) notifyAuthExpired(path, token)
+    throw e
   }
-  return unwrap(payload, res.status)
 }
 
 export const http = {

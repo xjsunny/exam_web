@@ -21,7 +21,7 @@ function optClass(letter) {
 </script>
 
 <template>
-  <div class="q-item" :id="'q-' + q.seq">
+  <div class="q-item" :class="{ 'q-card': graded }" :id="'q-' + q.seq">
     <div v-if="q.stem" class="q-stem"><span class="num">{{ q.seq }}.</span><span v-html="q.stem"></span></div>
 
     <div class="opts" :class="{ 'no-stem': !q.stem }">
@@ -40,10 +40,13 @@ function optClass(letter) {
       <template v-else>你的答案 <s>{{ selected || '（未作答）' }}</s> · 正确 <b>{{ q.answer }}</b></template>
     </div>
 
-    <div v-if="graded && q.explanation && q.explanation.length" class="explain">
-      <div v-for="(b, i) in q.explanation" :key="i" class="explain-block">
-        <span class="explain-label">{{ b.label }}</span>
-        <span class="explain-text">{{ b.text }}</span>
+    <div v-if="graded && q.explanation && q.explanation.length" class="qc-detail">
+      <div class="qc-detail-bar"><span class="qc-detail-name">题目解析</span></div>
+      <div class="explain">
+        <div v-for="(b, i) in q.explanation" :key="i" class="ref-card">
+          <div class="ref-card-title"><span class="ref-card-bar"></span>{{ b.label }}</div>
+          <div class="ref-card-body">{{ b.text }}</div>
+        </div>
       </div>
     </div>
   </div>
@@ -51,6 +54,7 @@ function optClass(letter) {
 
 <style scoped>
 .q-item { margin-bottom: 32px; }
+.q-item.q-card { margin-bottom: 20px; }
 .q-item:last-child { margin-bottom: 0; }
 .q-stem { font-size: 15px; font-weight: 500; margin-bottom: 9px; }
 .q-stem .num { color: var(--primary-dark); font-weight: 700; margin-right: 6px; }
@@ -71,8 +75,5 @@ function optClass(letter) {
 .verdict { font-size: 12px; margin-top: 6px; }
 .verdict b { color: var(--green); }
 .verdict s { color: var(--red); }
-.explain { margin-top: 10px; border-top: 1px dashed var(--border); padding-top: 8px; display: grid; gap: 6px; }
-.explain-block { font-size: 13px; line-height: 1.7; color: var(--text-2); }
-.explain-label { display: inline-block; font-weight: 600; color: var(--primary-dark); background: var(--primary-light); border-radius: 4px; padding: 1px 7px; margin-right: 8px; font-size: 12px; }
-.explain-text { white-space: pre-wrap; }
+.explain { display: block; }
 </style>

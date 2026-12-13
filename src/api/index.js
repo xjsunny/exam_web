@@ -9,7 +9,7 @@ import { http } from './request'
 import { SESSIONS, LEVELS } from '@/data/papers'
 import { RECORDS } from '@/data/records'
 import { WRONG_BOOK } from '@/data/wrongBook'
-import { DASHBOARD } from '@/data/dashboard'
+
 import { MOCK_EXAM } from '@/data/examPaper'
 
 const delay = (v, ms = 120) => new Promise((res) => setTimeout(() => res(v), ms))
@@ -88,8 +88,71 @@ const normalizeExam = (d) => ({
 })
 
 export const api = {
-  fetchDashboard: () => delay(DASHBOARD),
-  fetchSessions: () => delay(SESSIONS),
+  // 首页仪表盘：真实作答聚合（统计 / 趋势 / 能力得分率）。需登录；未接后端时返回空态。
+  fetchDashboard: (level) => {
+    if (!REAL_EXAM) {
+      return delay({ stats: { completed: 0, latest_score: 0, delta: 0, wrong_count: 0 }, trend: [], abilities: [], ability_tip: '' })
+    }
+    const qs = level ? '?level=' + encodeURIComponent(level) : ''
+    return http.get('/dashboard' + qs)
+  },
+  // 拉取试卷列表（含每套作答统计）。level=CET-6/CET-4，默认六级。
+  fetchSessions: (level) => {
+    const lv = level || 'CET-6'
+    if (!REAL_EXAM) {
+      // 本地 mock：把旧 SESSIONS 结构转换为新结构（sets 数组），保证视图层一致。
+      return delay((SESSIONS || []).map((s) => ({
+        y: s.y, m: s.m,
+        sets: (s.d || []).map((_, i) => ({
+          set: i + 1,
+          title: `${s.y}年${s.m}月真题 第${i + 1}套`,
+          totalScore: 710,
+          durationMin: 140,
+          submitCount: (s.u && s.u[i]) || 0,
+          avgScore: 0,
+          maxScore: 0
+        }))
+      })))
+    }
+    // 路径不带 /v1（VITE_API_BASE 已含 /api/v1）。默认 CET-6 时不带 level 参数，
+    // 仅在切到 CET-4 时附带，既去掉冗余的 ?level=CET-6，又保留级别切换。
+    const qs = lv && lv !== 'CET-6' ? '?level=' + encodeURIComponent(lv) : ''
+    return http.get('/papers' + qs).then((d) => {
+      const normSet = (s) => ({
+        set: s.set,
+        title: s.title,
+        totalScore: s.total_score,
+        durationMin: s.duration_min,
+        submitCount: s.submit_count,
+        avgScore: s.avg_score,
+        maxScore: s.max_score
+      })
+      return (d.sessions || []).map((s) => ({ y: s.y, m: s.m, sets: (s.sets || []).map(normSet) }))
+    })
+  },
+  // 当前登录用户已交卷的试卷清单（用于“已完成”判定）。需登录，否则后端 401。
+  // 未接入真实后端（VITE_REAL_EXAM_API=false）时返回空，前端退回本地状态。
+  fetchMyPapers: (level) => {
+    if (!REAL_EXAM) return Promise.resolve({ done: [] })
+    const qs = level ? '?level=' + encodeURIComponent(level) : ''
+    return http.get('/papers/mine' + qs)
+  },
+  // 当前登录用户提交记录概览（成绩分析页）。需登录；未接入真实后端返回空。
+  fetchMySubmissions: (level) => {
+    if (!REAL_EXAM) return Promise.resolve({ list: [] })
+    const qs = level ? '?level=' + encodeURIComponent(level) : ''
+    return http.get('/exam/submissions' + qs)
+  },
+  // 拉取某次提交的真实作答明细（含客观题答案），用于成绩报告 review 还原。
+  fetchSubmission: (id) => {
+    if (!REAL_EXAM) return Promise.resolve(null)
+    return http.get('/exam/submission?submission_id=' + encodeURIComponent(id))
+  },
+  // 当前登录用户错题本（真实作答数据）。需登录；未接入真实后端返回空。
+  fetchMyWrong: () => {
+    if (!REAL_EXAM) return Promise.resolve({ list: [], total: 0 })
+    return http.get('/exam/wrong')
+  },
   fetchLevels: () => delay(LEVELS),
   fetchRecords: () => delay(RECORDS),
   fetchWrongBook: () => delay(WRONG_BOOK),

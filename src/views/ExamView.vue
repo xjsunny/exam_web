@@ -6,11 +6,22 @@ import { useToast } from '@/composables/useToast'
 import { api } from '@/api'
 import QuestionItem from '@/components/QuestionItem.vue'
 import AnswerSheet from '@/components/AnswerSheet.vue'
+import { useExamFullscreen } from '@/composables/useExamFullscreen'
 
 const route = useRoute()
 const router = useRouter()
 const exam = useExamStore()
 const { push } = useToast()
+const fullscreen = useExamFullscreen()
+const isImmersive = computed(() => fullscreen.immersive.value)
+const isBrowserFull = computed(() => fullscreen.browserFull.value)
+
+// 左上按钮：浏览器已全屏 → 退出（恢复导航栏 + 退出原生全屏）；否则申请进入。
+// 以「浏览器全屏」为准，因为沉浸式全屏可能在自动申请被拒时已生效。
+async function toggleFullscreen() {
+  if (fullscreen.browserFull.value) await fullscreen.exit()
+  else await fullscreen.enter({ browser: true })
+}
 
 const loading = ref(true)
 const loadError = ref('')
@@ -25,6 +36,24 @@ const curQ = ref(0)
 const submitted = ref(false)
 const paused = ref(false)
 const showResult = ref(false)
+const bankPop = ref(null) // 选词填空下拉浮层 { seq, m, x, y }
+// 成绩报告（review）：写作/翻译解析拆成「参考答案解析」与「AI 点评」两个 tab
+const subGrades = ref({}) // type(writing/translation) -> { score, max_score, comment }，来自后端异步 AI 批改
+const subPending = ref(false) // 主观题评分仍在异步处理
+const explainTab = ref({ writing: 'ref', translation: 'ref' }) // 每个主观 Part 当前展示的 tab
+// AI 评语按提示词约定含「1）总评 2）具体改进意见 3）句子改进」，拆分为独立块展示
+const COMMENT_LABELS = ['总评', '具体改进意见', '句子改进']
+function commentBlocks(text) {
+  if (!text) return []
+  const segs = String(text)
+    .split(/(?=\s*(?:[123][）.、])\s*)/)
+    .map((s) => s.replace(/^\s*(?:[123][）.、])\s*/, '').trim())
+    .filter(Boolean)
+  if (segs.length >= 2) {
+    return segs.slice(0, 3).map((s, i) => ({ label: COMMENT_LABELS[i] || '其他', text: s }))
+  }
+  return []
+}
 let timer = null
 
 const ROMAN = ['', 'Ⅰ', 'Ⅱ', 'Ⅲ', 'Ⅳ']
@@ -99,9 +128,32 @@ function optionsOf(q, material) {
     return Object.entries(material.wordBank || {}).sort(([a], [b]) => (a < b ? -1 : 1)).map(([letter, text]) => ({ letter, text }))
   }
   if (q.type === 'statement_match') {
-    return Array.from({ length: 16 }, (_, i) => ({ letter: String.fromCharCode(65 + i), text: 'Paragraph ' + String.fromCharCode(65 + i) }))
+    return matchLetters(material).map((letter) => ({ letter, text: 'Paragraph ' + letter }))
   }
   return q.options || []
+}
+
+// 段落匹配：从正文解析实际存在的段落字母（与 matchHtml 的段落切分规则一致）
+const MATCH_FALLBACK = Array.from({ length: 16 }, (_, i) => String.fromCharCode(65 + i))
+const matchLetterCache = new WeakMap()
+function matchLetters(m) {
+  if (matchLetterCache.has(m)) return matchLetterCache.get(m)
+  const set = new Set()
+  for (const line of String(m?.content || '').split(/\n+/)) {
+    const hit = line.trim().match(/^([A-P])\)\s*/)
+    if (hit) set.add(hit[1])
+  }
+  const letters = set.size ? [...set].sort() : MATCH_FALLBACK
+  matchLetterCache.set(m, letters)
+  return letters
+}
+// statement 行内下拉选择段落：与词库/点段落作答共用 sel，并同步当前题
+function onMatchSelect(seq, e) {
+  if (submitted.value) return
+  const letter = e.target.value
+  if (letter) sel[seq] = letter
+  else delete sel[seq]
+  curQ.value = seq
 }
 
 // ---- 选词填空（word_bank）：不逐题渲染 26~35，原文空位 + 词库面板作答 ----
@@ -149,19 +201,46 @@ function pickFor(m, letter) {
   const next = seqs.slice(seqs.indexOf(target) + 1).find((s) => !sel[s]) || seqs.find((s) => !sel[s])
   if (next) curQ.value = next
 }
-// 点正文：选词填空空位 → 设为当前空；段落匹配段落 → 用段落字母作答当前题
+// 点正文：选词填空空位 → 打开该题号的下拉（选项为 word bank 单词）；段落匹配段落 → 用段落字母作答当前题
 function onPassageClick(e, m) {
   if (submitted.value) return
   const blank = e.target.closest('.blank')
   if (blank) {
     const seq = Number(blank.dataset.seq)
-    if (seq) curQ.value = seq
+    if (!seq) return
+    curQ.value = seq
+    if (m && m.type === 'word_bank') openBankPop(blank, m, seq)
     return
   }
   if (m && m.type === 'matching') {
     const para = e.target.closest('.para')
     if (para && para.dataset.par) pickFor(m, para.dataset.par)
   }
+}
+
+// 选词填空：点击题号弹出下拉浮层，选项来自该材料的 word bank（A~O）
+function openBankPop(el, m, seq) {
+  if (bankPop.value?.seq === seq) { bankPop.value = null; return } // 再点同一题号收起
+  const r = el.getBoundingClientRect()
+  const W = 248, H = 300
+  const x = Math.max(8, Math.min(r.left, window.innerWidth - W - 12))
+  let y = r.bottom + 6
+  if (y + H > window.innerHeight) y = Math.max(8, r.top - H - 6) // 靠近视口底部时向上展开
+  bankPop.value = { seq, m, x, y }
+}
+function chooseBank(letter) {
+  const p = bankPop.value
+  if (!p) return
+  if (letter) sel[p.seq] = letter
+  else delete sel[p.seq]
+  curQ.value = p.seq
+  bankPop.value = null
+}
+// 点击浮层和题号以外的地方收起（捕获阶段，先于业务点击执行）
+function onDocClick(e) {
+  if (!bankPop.value) return
+  if (e.target.closest?.('.bank-pop') || e.target.closest?.('.blank')) return
+  bankPop.value = null
 }
 
 // 段落匹配（matching）：按段落渲染，段首 A) 加粗、段间留白，仿卷面排版
@@ -208,6 +287,7 @@ function passageHtml(content, m) {
     const q = qBySeq[seq]
     let grade = ''
     if (isReview.value && q && sel[seq]) grade = sel[seq] === q.answer ? ' right' : ' wrong'
+    // 选中后空位只显示所选单词（不显示词库字母）
     const word = sel[seq] ? `<span class="blank-word${grade}">${bankWord(m, sel[seq])}</span>` : ''
     const active = !submitted.value && seq === curQ.value ? ' active' : ''
     return `<span class="blank${active}" data-seq="${n}"><span class="blank-no">${n}</span>${word}<span class="blank-line"></span></span>`
@@ -251,6 +331,7 @@ function pick(seq) {
 async function submit(auto = false) {
   if (submitted.value) { showResult.value = true; return }
   submitted.value = true
+  bankPop.value = null
   paused.value = false
   clearInterval(timer)
   const y = Number(route.query.y), m = Number(route.query.m), set = Number(route.query.set)
@@ -276,6 +357,11 @@ async function submit(auto = false) {
     if (res && typeof res.correct_count === 'number') {
       push(`已交卷 · 客观题 ${res.correct_count}/${res.total_objective}`)
     }
+    // 交卷成功：通知首页 / 试卷列表等页面刷新真实数据（同页事件 + 跨标签页 storage）
+    try {
+      localStorage.setItem('exam_data_version', String(Date.now()))
+      window.dispatchEvent(new Event('exam:data-changed'))
+    } catch { /* 隐私模式下 localStorage 可能不可写 */ }
   } catch (e) {
     push('提交记录失败：' + e.message)
   }
@@ -314,6 +400,32 @@ async function load() {
     if (mode.value === 'review') {
       submitted.value = true
       remaining.value = 0
+      // 成绩报告入口会带 subId：拉取该次真实提交，还原用户作答与作文
+      const subId = Number(route.query.subId)
+      if (subId) {
+        try {
+          const sub = await api.fetchSubmission(subId)
+          if (sub && Array.isArray(sub.answers)) {
+            for (const a of sub.answers) {
+              // 客观题还原选项；写作/翻译原文存于 essays（答案列存不下整篇作文）
+              if (a.question_type === 'writing' || a.question_type === 'translation') continue
+              sel[a.seq_no] = a.user_answer || ''
+            }
+          }
+          if (sub && sub.essays) {
+            essays.writing = sub.essays.writing || ''
+            essays.translation = sub.essays.translation || ''
+          }
+          if (sub && Array.isArray(sub.subjective)) {
+            const g = {}
+            for (const x of sub.subjective) g[x.type] = x
+            subGrades.value = g
+            subPending.value = !!sub.subjective_pending
+          }
+        } catch {
+          /* 还原失败不影响查看试卷 */
+        }
+      }
     } else {
       const saved = mode.value === 'resume' ? exam.getSession(key.value) : null
       if (saved && !saved.submitted) {
@@ -338,6 +450,7 @@ async function load() {
 // 左侧考试流程导航：随滚动高亮当前所在 Part
 const activePart = ref(1)
 function onScroll() {
+  if (bankPop.value) bankPop.value = null // 浮层为 fixed 定位，滚动后不再贴合题号
   let cur = parts.value[0]?.no ?? 1
   for (const p of parts.value) {
     const el = document.getElementById('part-' + p.no)
@@ -355,15 +468,34 @@ function jumpPart(no) {
 onMounted(() => {
   load()
   window.addEventListener('scroll', onScroll, { passive: true })
+  document.addEventListener('click', onDocClick, true)
+  fullscreen.bind()
+  // 开始模考 / 继续作答：进入全屏。列表页点击时已借该手势申请过原生全屏（SPA 跳转不会重置），
+  // 这里兜底再试一次；直接输入 URL 访问时浏览器会因缺少手势拒绝，降级为页面级全屏并给出引导。
+  if (route.query.mode !== 'review') {
+    fullscreen.enter({ browser: true }).then(() => {
+      if (!fullscreen.browserFull.value) push('浏览器未允许自动全屏，点左上角「进入全屏」即可')
+    })
+  }
 })
 onBeforeUnmount(() => {
   clearInterval(timer)
   window.removeEventListener('scroll', onScroll)
+  document.removeEventListener('click', onDocClick, true)
+  fullscreen.unbind()
+  fullscreen.exit() // 离开答题页：恢复导航栏，并退出浏览器全屏
 })
 </script>
 
 <template>
+  <div class="exam-root" :class="{ immersive: isImmersive }">
   <div class="ctrl-bar">
+    <button
+      v-if="mode !== 'review'"
+      class="fs-btn"
+      :title="isBrowserFull ? '退出全屏，恢复导航栏' : '进入全屏'"
+      @click="toggleFullscreen"
+    ><span class="fs-ico">{{ isBrowserFull ? '⤡' : '⤢' }}</span>{{ isBrowserFull ? '退出全屏' : '进入全屏' }}</button>
     <span class="lbl">答题页</span>
     <span class="mode-badge" :class="mode === 'review' ? 'mc-review' : mode === 'resume' ? 'mc-resume' : 'mc-mock'">
       {{ mode === 'review' ? '◉ 查看解析' : mode === 'resume' ? '⟳ 继续作答' : '▶ 开始模考' }}
@@ -408,7 +540,10 @@ onBeforeUnmount(() => {
                   <div v-if="material.content" class="passage" :class="{ 'no-scroll': material.type === 'word_bank' || material.type === 'matching' || material.type === 'careful_reading' }" v-html="renderContent(material)" @click="onPassageClick($event, material)"></div>
                   <div v-if="isReview && material.script" class="passage script">{{ material.script }}</div>
                   <div v-if="isReview && material.contentTrans" class="passage trans">{{ material.contentTrans }}</div>
-                  <!-- 选词填空：词库面板（两列，替代逐题渲染） -->
+                  <!-- 选词填空：点击文中题号下拉选词；下方词库仍可直接点词作答 -->
+                  <div v-if="material.type === 'word_bank' && material.wordBank" class="bank-tip">
+                    点击文中蓝色题号可下拉选词，选中后空位显示所选单词
+                  </div>
                   <div v-if="material.type === 'word_bank' && material.wordBank" class="word-bank">
                     <button
                       v-for="o in bankOptions(material)" :key="o.letter"
@@ -428,6 +563,18 @@ onBeforeUnmount(() => {
                   <div v-if="material.type === 'matching'" class="match-q">
                     <div v-for="q in material.questions" :key="q.seq" class="mq-row" :id="'q-' + q.seq" :class="{ cur: curQ === q.seq }" @click="curQ = q.seq">
                       <span class="mq-no">{{ q.seq }}.</span><span class="mq-stem">{{ q.stem }}</span>
+                      <select
+                        class="mq-select"
+                        :class="{ done: sel[q.seq], right: isReview && sel[q.seq] === q.answer, wrong: isReview && sel[q.seq] && sel[q.seq] !== q.answer }"
+                        :value="sel[q.seq] || ''"
+                        :disabled="submitted"
+                        :aria-label="'第 ' + q.seq + ' 题选择段落'"
+                        @click.stop
+                        @change="onMatchSelect(q.seq, $event)"
+                      >
+                        <option value="">--</option>
+                        <option v-for="L in matchLetters(material)" :key="L" :value="L">{{ L }}</option>
+                      </select>
                       <span v-if="isReview" class="mq-exp">{{ q.answer }} · {{ (q.explanation || []).map((b) => b.text).join(' ') }}</span>
                     </div>
                   </div>
@@ -440,17 +587,50 @@ onBeforeUnmount(() => {
               </div>
             </template>
 
-            <!-- 无 Section 的材料（写作 / 翻译） -->
+            <!-- 无 Section 的材料（写作 / 翻译）：题目、作答、解析同属一张卡片 -->
             <template v-for="material in part.materials" :key="material.type">
-              <!-- 写作：题目要求已由 Part.directions 展示，材料 content 为空，不再单独渲染 -->
-              <div v-if="material.type === 'writing' && material.content" class="writing-prompt" v-html="material.content"></div>
-              <div v-if="material.type === 'translation'" class="trans-cn" v-html="material.content"></div>
-              <textarea v-if="material.type === 'writing'" v-model="essays.writing" class="writing-box" :disabled="submitted" placeholder="在此作答（150–200 词）…"></textarea>
-              <textarea v-if="material.type === 'translation'" v-model="essays.translation" class="writing-box trans-box" :disabled="submitted" placeholder="Enter your translation here…"></textarea>
-              <div v-if="isReview" class="subj-explain">
-                <div v-for="q in material.questions" :key="q.seq" class="explain">
-                  <div v-for="(b, i) in q.explanation" :key="i" class="explain-block">
-                    <span class="explain-label">{{ b.label }}</span><span class="explain-text">{{ b.text }}</span>
+              <div class="subj-card" :class="{ 'q-card': isReview }">
+                <!-- 写作：题目要求已由 Part.directions 展示，材料 content 为空，不再单独渲染 -->
+                <div v-if="material.type === 'writing' && material.content" class="writing-prompt" v-html="material.content"></div>
+                <div v-if="material.type === 'translation'" class="trans-cn" v-html="material.content"></div>
+                <div v-if="isReview" class="subj-answer-head"><span class="qc-detail-name">我的作答</span></div>
+                <textarea v-if="material.type === 'writing'" v-model="essays.writing" class="writing-box" :disabled="submitted" placeholder="在此作答（150–200 词）…"></textarea>
+                <textarea v-if="material.type === 'translation'" v-model="essays.translation" class="writing-box trans-box" :disabled="submitted" placeholder="Enter your translation here…"></textarea>
+                <div v-if="isReview" class="qc-detail">
+                  <div class="qc-detail-bar">
+                    <span class="qc-detail-name">解析与点评</span>
+                    <div class="tabs">
+                      <button :class="{ active: explainTab[material.type] === 'ref' }" @click="explainTab[material.type] = 'ref'">参考答案解析</button>
+                      <button :class="{ active: explainTab[material.type] === 'ai' }" @click="explainTab[material.type] = 'ai'">AI 点评</button>
+                    </div>
+                  </div>
+                  <div v-show="explainTab[material.type] === 'ref'" class="explain">
+                    <div v-for="q in material.questions" :key="q.seq" class="ref-group">
+                      <div v-for="(b, i) in (q.explanation || [])" :key="i" class="ref-card">
+                        <div class="ref-card-title"><span class="ref-card-bar"></span>{{ b.label }}</div>
+                        <div class="ref-card-body">{{ b.text }}</div>
+                      </div>
+                    </div>
+                  </div>
+                  <div v-show="explainTab[material.type] === 'ai'" class="ai-grade">
+                    <template v-if="subGrades[material.type]">
+                      <div class="ai-score">
+                        <span class="ai-score-label">AI 评分</span>
+                        <span class="ai-score-val"><b>{{ subGrades[material.type].score }}</b><i v-if="subGrades[material.type].max_score"> / {{ subGrades[material.type].max_score }}</i></span>
+                        <span class="ai-score-unit">分</span>
+                      </div>
+                      <template v-if="commentBlocks(subGrades[material.type].comment).length">
+                        <div v-for="(b, i) in commentBlocks(subGrades[material.type].comment)" :key="i" class="ai-card" :class="'ai-card--' + i">
+                          <div class="ai-card-title"><span class="ai-card-bar"></span>{{ b.label }}</div>
+                          <div class="ai-card-body">{{ b.text }}</div>
+                        </div>
+                      </template>
+                      <div v-else class="ai-card ai-card--0">
+                        <div class="ai-card-title"><span class="ai-card-bar"></span>点评</div>
+                        <div class="ai-card-body">{{ subGrades[material.type].comment || '（暂无评语）' }}</div>
+                      </div>
+                    </template>
+                    <div v-else class="empty-tip">{{ subPending ? 'AI 批改进行中，稍后刷新查看' : '暂无 AI 点评（本次未提交或尚未批改）' }}</div>
                   </div>
                 </div>
               </div>
@@ -468,6 +648,26 @@ onBeforeUnmount(() => {
       </div>
     </template>
   </div>
+  </div>
+
+  <!-- 选词填空：跟随题号的浮动下拉，选项来自该材料的 word bank -->
+  <Teleport to="body">
+    <div
+      v-if="bankPop && !submitted"
+      class="bank-pop"
+      :style="{ left: bankPop.x + 'px', top: bankPop.y + 'px' }"
+    >
+      <div class="bp-title">
+        <span>第 {{ bankPop.seq }} 题 · 选择单词</span>
+        <button v-if="sel[bankPop.seq]" class="bp-clear" @click="chooseBank('')">清除</button>
+      </div>
+      <button
+        v-for="o in bankOptions(bankPop.m)" :key="o.letter"
+        class="bp-opt" :class="{ chosen: sel[bankPop.seq] === o.letter }"
+        @click="chooseBank(o.letter)"
+      ><b>{{ o.letter }})</b> {{ o.text }}</button>
+    </div>
+  </Teleport>
 
   <Teleport to="body">
     <div v-if="showResult" class="modal show" @click.self="showResult = false">
@@ -491,6 +691,14 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .ctrl-bar { position: sticky; top: 60px; z-index: 90; background: #0f172a; color: #fff; padding: 9px 20px; display: flex; align-items: center; gap: 12px; font-size: 13px; }
+/* 左上：退出/进入全屏按钮 */
+.fs-btn { display: inline-flex; align-items: center; gap: 6px; flex: none; background: rgba(255,255,255,.1); color: #e2e8f0; border: 1px solid rgba(255,255,255,.22); border-radius: 8px; padding: 7px 12px; font-size: 12.5px; white-space: nowrap; transition: .15s; }
+.fs-btn:hover { background: rgba(255,255,255,.2); color: #fff; }
+.fs-ico { font-size: 14px; line-height: 1; }
+/* 沉浸式全屏：站点导航已隐藏，控制条贴视口顶部、全宽，倒计时/交卷仍在右上 */
+.immersive .ctrl-bar { position: fixed; top: 0; left: 0; right: 0; height: 60px; box-sizing: border-box; }
+.immersive .wrap { padding-top: 78px; }
+.immersive .side, .immersive .part-nav { top: 72px; }
 .ctrl-bar .lbl { color: #94a3b8; letter-spacing: 1px; font-size: 11px; }
 .mode-badge { font-size: 12px; font-weight: 600; padding: 3px 11px; border-radius: 999px; }
 .mc-mock { background: var(--primary); color: #fff; } .mc-resume { background: var(--amber); color: #fff; } .mc-review { background: var(--green); color: #fff; }
@@ -524,6 +732,7 @@ onBeforeUnmount(() => {
 .passage { font-size: 14.5px; line-height: 1.9; color: #374151; max-height: 260px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; margin-bottom: 18px; background: #fcfdfe; white-space: pre-wrap; }
 .passage :deep(.blank) { display: inline-flex; flex-direction: column; align-items: center; margin: 0 3px; line-height: 1; cursor: pointer; }
 .passage :deep(.blank-no) { font-size: 10px; font-weight: 700; color: var(--primary-dark); line-height: 1.2; border-radius: 4px; padding: 0 3px; }
+.passage :deep(.blank:hover) .blank-no { background: var(--primary-light); }
 .passage :deep(.blank-line) { display: inline-block; width: 44px; border-bottom: 1.5px solid #1f2937; margin-top: 2px; }
 .passage :deep(.blank.active) .blank-no { color: #fff; background: var(--primary); }
 .passage :deep(.blank.active) .blank-line { border-color: var(--primary); }
@@ -539,6 +748,17 @@ onBeforeUnmount(() => {
 /* 仔细阅读正文：每段首行缩进两字 */
 .passage :deep(.rd-para) { margin: 0 0 10px; text-indent: 2em; }
 .passage :deep(.rd-para:last-child) { margin-bottom: 0; }
+/* 选词填空：题号下拉 */
+.bank-tip { font-size: 12px; color: var(--primary-dark); background: var(--primary-light); border-left: 3px solid var(--primary); border-radius: 6px; padding: 8px 12px; margin-bottom: 12px; }
+.bank-pop { position: fixed; z-index: 300; width: 248px; max-height: 300px; overflow: auto; background: #fff; border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 34px rgba(16,24,40,.2); padding: 6px; }
+.bp-title { position: sticky; top: 0; z-index: 1; background: #fff; display: flex; align-items: center; justify-content: space-between; font-size: 12px; font-weight: 600; color: var(--text-2); padding: 7px 10px 9px; border-bottom: 1px solid var(--border); margin-bottom: 4px; }
+.bp-opt { display: block; width: 100%; text-align: left; border: none; background: #fff; padding: 6px 10px; border-radius: 6px; font-size: 13px; color: var(--text); }
+.bp-opt b { color: var(--primary-dark); margin-right: 6px; }
+.bp-opt:hover { background: var(--primary-light); }
+.bp-opt.chosen { background: var(--primary); color: #fff; font-weight: 600; }
+.bp-opt.chosen b { color: #fff; }
+.bp-clear { border: none; background: var(--primary-light); border-radius: 5px; padding: 2px 8px; font-size: 11px; font-weight: 500; color: var(--primary-dark); }
+.bp-clear:hover { color: var(--red); background: var(--red-light); }
 /* 选词填空词库面板：两列（左 A~H / 右 I~O），仿卷面排版 */
 .word-bank { display: grid; grid-template-columns: 1fr 1fr; grid-auto-flow: column; grid-template-rows: repeat(8, auto); gap: 7px 24px; border: 1px solid var(--border); border-radius: 8px; padding: 14px 18px; margin-bottom: 18px; background: #fcfdfe; }
 .wb-item { text-align: left; font-size: 14px; color: var(--text); background: transparent; border: none; padding: 3px 8px; border-radius: 6px; cursor: pointer; transition: .12s; }
@@ -548,19 +768,28 @@ onBeforeUnmount(() => {
 .wb-item.cur { background: var(--primary-light); color: var(--primary-dark); font-weight: 600; }
 .wb-item.right { color: var(--green); font-weight: 600; }
 .wb-item.wrong { color: var(--red); }
-.bank-explain { margin-top: 10px; border-top: 1px dashed var(--border); padding-top: 8px; display: grid; gap: 6px; }
+.bank-explain { margin-top: 16px; padding: 14px 0 0; border-top: 1px solid var(--border); }
+.bank-explain::before { content: "答案与解析"; display: inline-flex; align-items: center; margin-bottom: 10px; font-size: 12.5px; font-weight: 600; color: var(--text-2); letter-spacing: .2px; border-left: 3px solid var(--primary); padding-left: 8px; }
 .bank-exp-row { font-size: 13px; line-height: 1.7; color: var(--text-2); }
 .bank-exp-row .ok { color: var(--green); font-weight: 600; }
 .bank-exp-row .nope { color: var(--red); font-weight: 600; }
 .bank-exp-row .exp-text { display: block; }
-/* 段落匹配：statement 列表 */
+/* 段落匹配：statement 列表 + 行内答案下拉框 */
 .match-q { border: 1px solid var(--border); border-radius: 8px; padding: 4px 12px; margin-bottom: 18px; background: #fcfdfe; }
-.mq-row { padding: 9px 4px; font-size: 14px; line-height: 1.8; color: var(--text); border-bottom: 1px dashed var(--border); cursor: pointer; }
+.mq-row { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 2px 8px; padding: 9px 4px; font-size: 14px; line-height: 1.8; color: var(--text); border-bottom: 1px dashed var(--border); cursor: pointer; }
 .mq-row:last-child { border-bottom: none; }
 .mq-row:hover { background: var(--primary-light); }
 .mq-row.cur { background: var(--primary-light); }
-.mq-no { font-weight: 700; color: var(--primary-dark); margin-right: 6px; }
-.mq-exp { display: block; font-size: 12.5px; color: var(--text-2); line-height: 1.6; margin-top: 2px; }
+.mq-no { flex: none; font-weight: 700; color: var(--primary-dark); }
+.mq-stem { flex: 1 1 300px; min-width: 0; }
+.mq-select { flex: none; margin-left: auto; align-self: center; width: 48px; padding: 3px 4px; text-align: center; font: inherit; font-size: 12.5px; line-height: 1.4; color: var(--text-2); background: #fff; border: 1px solid var(--border); border-radius: 7px; cursor: pointer; transition: .12s; }
+.mq-select:hover:not(:disabled) { border-color: var(--primary); }
+.mq-select:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary-light); }
+.mq-select.done { color: var(--primary-dark); border-color: var(--primary); background: var(--primary-light); font-weight: 600; }
+.mq-select.right { color: var(--green); border-color: var(--green); background: var(--green-light); }
+.mq-select.wrong { color: var(--red); border-color: var(--red); background: var(--red-light); }
+.mq-select:disabled { cursor: default; opacity: .9; }
+.mq-exp { flex: 1 1 100%; display: block; font-size: 12.5px; color: var(--text-2); line-height: 1.6; margin-top: 2px; }
 .passage :deep(.para) { cursor: pointer; }
 .passage :deep(.para:hover) { background: #eef4ff; }
 .passage.trans { color: var(--text-2); background: #f8fafc; border-style: dashed; }
@@ -569,11 +798,9 @@ onBeforeUnmount(() => {
 .writing-box:focus { outline: none; border-color: var(--primary); }
 .writing-prompt { font-size: 14px; color: #374151; background: var(--primary-light); border-radius: 8px; padding: 12px 16px; margin-bottom: 12px; white-space: pre-wrap; }
 .trans-cn { font-size: 14.5px; line-height: 1.9; color: #374151; border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; margin-bottom: 12px; background: #fcfdfe; white-space: pre-wrap; }
-.subj-explain { margin-top: 12px; border-top: 1px dashed var(--border); padding-top: 10px; }
-.explain { display: grid; gap: 6px; }
-.explain-block { font-size: 13px; line-height: 1.7; color: var(--text-2); }
-.explain-label { display: inline-block; font-weight: 600; color: var(--primary-dark); background: var(--primary-light); border-radius: 4px; padding: 1px 7px; margin-right: 8px; font-size: 12px; }
-.explain-text { white-space: pre-wrap; }
+.explain, .ref-group, .ai-grade { display: block; }
+.subj-answer-head { margin: 4px 0 8px; }
+.subj-card.q-card .writing-box { margin-bottom: 0; }
 .side { position: sticky; top: 100px; min-width: 0; width: auto; z-index: 50; background: #fff; border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); padding: 20px; display: flex; flex-direction: column; gap: 20px; }
 /* 考试流程导航：左侧栏内 sticky 固定，随试卷滚动 */
 .part-nav { position: sticky; top: 100px; margin: 0 -20px 0 -36.5px; display: flex; flex-direction: column; align-items: stretch; gap: 10px; z-index: 50; background: #fff; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; box-shadow: var(--shadow); }
@@ -596,5 +823,12 @@ onBeforeUnmount(() => {
 .acts { display: flex; gap: 10px; margin-top: 22px; }
 .acts .btn { flex: 1; }
 @media (max-width: 1270px) { .exam-layout { grid-template-columns: minmax(0, 1fr) 280px; } .part-nav { display: none; } }
-@media (max-width: 960px) { .exam-layout { grid-template-columns: 1fr; } .side { position: static; } .exam-head .t { margin-right: 0; } }
+@media (max-width: 960px) {
+  .exam-layout { grid-template-columns: 1fr; }
+  .side { position: static; }
+  .exam-head .t { margin-right: 0; }
+  /* 窄屏控制条：隐藏次要文案，保证左上退出全屏 + 右上倒计时/交卷不挤 */
+  .ctrl-bar { gap: 8px; }
+  .ctrl-bar .lbl, .ctrl-hint { display: none; }
+}
 </style>

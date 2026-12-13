@@ -38,13 +38,17 @@ function onDocClick(e) {
 function onKeydown(e) {
   if (e.key === 'Escape' && menuOpen.value) closeMenu()
 }
+// 登录态失效后收起账户菜单 / 退出确认框，避免下次登录时残留
+function onAuthChanged() { menuOpen.value = false; showConfirm.value = false }
 onMounted(() => {
   document.addEventListener('click', onDocClick, true)
   document.addEventListener('keydown', onKeydown)
+  window.addEventListener('exam:auth-changed', onAuthChanged)
 })
 onBeforeUnmount(() => {
   document.removeEventListener('click', onDocClick, true)
   document.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('exam:auth-changed', onAuthChanged)
 })
 
 /* 二次确认：正在模考时退出会结束本场考试，必须让用户先知情 */

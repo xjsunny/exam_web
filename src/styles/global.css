@@ -89,7 +89,7 @@ a { color: inherit; }
 
 /* 标签切换 */
 .tabs { display: flex; gap: 0; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; width: fit-content; background: #fff; }
-.tabs button { border: none; background: #fff; padding: 9px 26px; font-size: 14px; color: var(--text-2); }
+.tabs button { border: none; background: #fff; padding: 7px 26px; font-size: 14px; color: var(--text-2); }
 .tabs button.active { background: var(--primary); color: #fff; font-weight: 500; }
 
 /* 筛选 chips */
@@ -112,3 +112,34 @@ a { color: inherit; }
 @media (max-width: 960px) {
   .wrap { padding: 0 16px 48px; }
 }
+
+/* ===== 题目卡：题干 / 作答 与解析 / 点评 同属一个框 ===== */
+.q-card { background: #fff; border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 2px 10px rgba(16, 24, 40, .05); padding: 18px 20px; }
+/* 解析区只是题目卡内的一段分区：一条分隔线，不再是独立框 */
+.qc-detail { margin: 16px 0 0; padding: 14px 0 0; border-top: 1px solid var(--border); }
+.qc-detail-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+.qc-detail-name { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 600; color: var(--text-2); letter-spacing: .2px; white-space: nowrap; }
+.qc-detail-name::before { content: ""; width: 3px; height: 13px; border-radius: 2px; background: var(--primary); }
+.qc-detail-bar .tabs { margin-left: auto; }
+.qc-detail .empty-tip { padding: 16px; }
+
+/* 解析 / 点评分段：整框内「标题 + 正文」平铺，段间细虚线，不再各自成框 */
+.ref-card, .ai-card { padding: 0 0 14px; margin: 0 0 14px; border-bottom: 1px dashed var(--border); }
+.ref-card:last-child, .ai-card:last-child { padding-bottom: 0; margin-bottom: 0; border-bottom: 0; }
+.ref-card-title, .ai-card-title { display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 600; color: var(--text); margin-bottom: 6px; }
+.ref-card-title { color: var(--primary-dark); }
+.ref-card-bar, .ai-card-bar { width: 3px; height: 14px; border-radius: 2px; background: var(--primary-dark); flex: none; }
+.ref-card-body, .ai-card-body { font-size: 13px; line-height: 1.75; color: var(--text-2); white-space: pre-wrap; }
+
+/* AI 评分：一行文字，不再是独立徽章框 */
+.ai-score { display: flex; align-items: baseline; gap: 8px; padding: 0 0 14px; margin: 0 0 14px; border-bottom: 1px dashed var(--border); }
+.ai-score-label { font-size: 13px; color: var(--text-2); }
+.ai-score-val { font-size: 24px; font-weight: 700; color: var(--primary-dark); font-variant-numeric: tabular-nums; line-height: 1; }
+.ai-score-val i { font-size: 14px; font-style: normal; color: var(--text-2); font-weight: 500; }
+.ai-score-unit { font-size: 13px; color: var(--text-2); }
+.ai-card--0 .ai-card-bar { background: #3b82f6; }
+.ai-card--0 .ai-card-title { color: #2563eb; }
+.ai-card--1 .ai-card-bar { background: #f59e0b; }
+.ai-card--1 .ai-card-title { color: #d97706; }
+.ai-card--2 .ai-card-bar { background: #10b981; }
+.ai-card--2 .ai-card-title { color: #059669; }
